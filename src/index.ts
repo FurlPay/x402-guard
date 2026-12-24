@@ -445,3 +445,8 @@ export class AdaptivePricer {
     return this.ewmaRatio;
   }
 }
+
+/** Apply to paid responses and single-use 402 quotes before sending them. */
+export const noStoreHeaders = Object.freeze({
+  "Cache-Control": "no-store, private",
+});

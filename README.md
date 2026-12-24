@@ -18,6 +18,21 @@ x402 decouples off-chain verification from on-chain settlement to get throughput
 | **F4** Denial of settlement | I2 Settlement Guarantee | An attacker floods the facilitator with slow settlements; the server has already delivered when honest settlements time out — service rendered, never paid. | `SettlementCapacityLimiter` in `guardedSettle` — reserve settlement capacity *before* serving; overflow gets 429, not free service (paper §5.4) |
 | **F5** Hidden-compute pricing | G2 dynamic billing | Pay-per-token cost is unknowable at quote time; adversarial prompts maximize compute per fixed quote and free-ride the difference. | `AdaptivePricer` — EWMA-learned billing weight; quote `estimate × ratio × margin` as the Vmax you escrow, refund honest callers at commit (paper §5.5) |
 
+### Cache leakage (Attack III in [Five Attacks on x402](https://arxiv.org/abs/2605.11781))
+
+Always set `Cache-Control: no-store, private` on paid responses and fresh 402 quotes.
+Settlement alone cannot prevent a shared cache from serving a previous response.
+Apply the header before sending the body and ensure your CDN honors it.
+
+```ts
+import { noStoreHeaders } from "@furlpay/x402-guard";
+
+return new Response(body, { status, headers: noStoreHeaders });
+```
+
+For existing headers, use `headers.set("Cache-Control", noStoreHeaders["Cache-Control"])`
+to replace any earlier cache policy while preserving fields such as `Vary`.
+
 ## Install
 
 ```sh
