@@ -27,6 +27,10 @@
     "./policy": {
       "types": "./dist/policy.d.ts",
       "import": "./dist/policy.js"
+    },
+    "./facilitator-binding": {
+      "types": "./dist/facilitator-binding.d.ts",
+      "import": "./dist/facilitator-binding.js"
     }
   },
   "scripts": {

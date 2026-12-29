@@ -163,6 +163,50 @@ const verdict = evaluateMandate({ policy, authorization, windowSpentAtomic, appr
 
 Step-up approval evidence (the signature half) lives in [`@furlpay/agent-trust`](https://github.com/FurlPay/agent-trust), which holds the keys; this package takes `verified` as an input and stays pure.
 
+### Attack I-B: bind who may settle, not just what was signed
+
+F1 binds the request and F2 linearizes the nonce, but neither binds **who may settle**. EIP-3009 `transferWithAuthorization` and an unbound Permit2 `settle()` are caller-unbound: any request-path observer who sees the signed payment header can submit the authorization first, consuming the nonce before the honest facilitator. The payer is charged, the honest settlement reverts, and the resource is denied (arXiv:2605.11781, Attack I-B).
+
+`@furlpay/x402-guard/facilitator-binding` is the off-chain half of the fix, a pure check the settlement contract mirrors on-chain:
+
+```ts
+import { assertFacilitatorBound } from "@furlpay/x402-guard/facilitator-binding";
+
+// Permit2: the signed witness names the only account allowed to settle.
+assertFacilitatorBound({
+  scheme: "permit2",
+  caller: msgSender,
+  endorsedFacilitators: [facilitatorAddress],
+  witnessFacilitator: witness.facilitator,
+});
+
+// EIP-3009: only bound when routed through an allow-listed wrapper.
+assertFacilitatorBound({
+  scheme: "eip3009",
+  caller: msgSender,
+  endorsedFacilitators: [facilitatorAddress],
+  viaBoundWrapper: true,
+});
+```
+
+The on-chain pattern it mirrors:
+
+```solidity
+// Permit2: enforce the witness commitment in settle().
+require(msg.sender == witness.facilitator, "not endorsed facilitator");
+
+// EIP-3009: gate the wrapper, since the token cannot gate itself.
+modifier onlyFacilitator() {
+    require(facilitators[msg.sender], "not endorsed facilitator");
+    _;
+}
+function settle(/* authorization */) external onlyFacilitator { /* ... */ }
+```
+
+This is the same shape as `X402Facilitator.settle` in the FurlPay monorepo, whose `onlyFacilitator` allow-list makes the settlement record authoritative.
+
+**The EIP-3009 residual, stated plainly:** `transferWithAuthorization` cannot itself be made caller-bound. A direct-to-token submission still pays the *signed* recipient, so there is no theft, but it consumes the nonce and can grief the honest path into paid-but-denied. The defense is not pretending otherwise; it is keeping the authoritative settlement record behind the allow-listed facilitator, so a preempted nonce is reconciled as paid-to-recipient rather than mistaken for a settled payment or a free retry. `checkFacilitatorBinding` returns this residual in every verdict, and a direct-to-token call is never reported as bound.
+
 ## Redis at scale
 
 Every atomicity guarantee the in-memory stores make rests on Node being single-threaded — `MemoryNonceStore.acquire` is safe only because no `await` sits between its read and its write. That is real, and it is worth nothing across two workers, two lambdas or two regions, which is how facilitators actually run. **The F2 race the paper reproduces is a race between machines.**
