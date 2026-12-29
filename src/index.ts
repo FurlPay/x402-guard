@@ -42,6 +42,13 @@
 //          ratio (EWMA) and quote Vmax = estimate × ratio × margin — feed it
 //          into the F3 escrow so honest callers get the overshoot refunded.
 //
+//   I-A Revert-grant / optimistic execution (arXiv:2605.11781, Attack I-A)
+//        → Confirmation-depth gating: a settlement reported confirmed at a
+//          shallow depth can still be reorged away after the resource ships.
+//          Require a value-scaled confirmation depth (Corollary 10) before
+//          `confirmed` is honored; below it the outcome is `unknown` and the
+//          nonce stays locked.
+//
 // Zero dependencies. The nonce store is an interface: the in-memory default is
 // correct within one process; back it with Redis SETNX for multi-instance
 // facilitators (the atomic check-and-set maps directly).
@@ -139,9 +146,72 @@ export class MemoryNonceStore implements NonceStore {
  * may still confirm. Rolling the latter back to Null is the F2/F4 replay hole.
  */
 export type SettleOutcome =
-  | { status: "confirmed"; transaction: string }
+  | {
+      status: "confirmed";
+      transaction: string;
+      /**
+       * Observed confirmation depth at the time the settler reports success.
+       * Required whenever `guardedSettle` is given `minConfirmations` or
+       * `amountAtomic`: a missing, non-finite or too-shallow depth is treated
+       * as `unknown`, never as success. A real settler MUST wait for the
+       * required depth before reporting `confirmed`.
+       */
+      confirmations?: number;
+    }
   | { status: "failed_no_tx" } // chain proves nothing settled → release
   | { status: "unknown" }; // timeout / indeterminate → keep PENDING, never free
+
+export interface RequiredConfirmationsOptions {
+  /** Atomic units per whole currency unit. Default 1_000_000 (USDC, 6 decimals). */
+  atomicPerUnit?: bigint | string;
+  /** Depth below one unit. Default 3 (Corollary 10, sub-$1, epsilon < 1e-2). */
+  low?: number;
+  /** Depth from one unit up to and including ten units. Default 6. */
+  mid?: number;
+  /** Depth above ten units. Default 12 (Corollary 10, above $10, epsilon < 1e-4). */
+  high?: number;
+}
+
+function parseAtomic(value: bigint | string, name: string): bigint {
+  let parsed: bigint;
+  try {
+    parsed = typeof value === "bigint" ? value : BigInt(value.trim());
+  } catch {
+    throw new RangeError(`${name} must be an integer amount in atomic units`);
+  }
+  if (parsed < 0n) throw new RangeError(`${name} must be non-negative`);
+  return parsed;
+}
+
+function parseDepth(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
+/**
+ * Confirmation depth required before a settlement of `amountAtomic` may be
+ * honored, per Corollary 10 of arXiv:2605.11781 (Attack I-A, revert-grant):
+ * 3 confirmations below one currency unit, 6 up to and including ten, and
+ * 12 above ten, on ~2s L2 blocks. Amounts are atomic units; the default
+ * scale is USDC's 6 decimals, so sub-$1 is `< 1_000_000` and above $10 is
+ * `> 10_000_000`. Tiers and scale are configurable for other chains/assets.
+ */
+export function requiredConfirmations(
+  amountAtomic: bigint | string,
+  opts: RequiredConfirmationsOptions = {}
+): number {
+  const amount = parseAtomic(amountAtomic, "amountAtomic");
+  const perUnit = parseAtomic(opts.atomicPerUnit ?? 1_000_000n, "atomicPerUnit");
+  if (perUnit === 0n) throw new RangeError("atomicPerUnit must be positive");
+  const low = parseDepth(opts.low ?? 3, "low");
+  const mid = parseDepth(opts.mid ?? 6, "mid");
+  const high = parseDepth(opts.high ?? 12, "high");
+  if (amount < perUnit) return low;
+  if (amount <= perUnit * 10n) return mid;
+  return high;
+}
 
 export type GuardedSettler<TReq> = (req: TReq) => Promise<SettleOutcome> | SettleOutcome;
 
@@ -149,6 +219,10 @@ export interface GuardResult {
   success: boolean;
   transaction?: string;
   reason?: string;
+  /** Observed confirmation depth, when the settler reported one. */
+  confirmations?: number;
+  /** Depth that was required, when confirmation gating was configured. */
+  requiredConfirmations?: number;
 }
 
 /** Releases a held capacity slot. Idempotent, so a `finally` can always call it. */
@@ -171,6 +245,20 @@ export interface GuardOptions<TReq> {
   binding?: { presented: string | undefined; method: string; uri: string; body?: string | Buffer };
   /** Optional F4 gate — settlement capacity is reserved before the nonce is claimed. */
   capacity?: CapacityLimiter;
+  /**
+   * Optional Attack I-A gate — minimum observed confirmation depth before a
+   * `confirmed` outcome is honored. Below it (or with no depth reported) the
+   * outcome is treated as `unknown`: no success, nonce stays locked.
+   */
+  minConfirmations?: number;
+  /**
+   * Optional Attack I-A gate — derive the required depth from the settled
+   * amount via `requiredConfirmations`. Combined with `minConfirmations`,
+   * the deeper of the two wins, so neither can weaken the other.
+   */
+  amountAtomic?: bigint | string;
+  /** Tier/scale overrides forwarded to `requiredConfirmations`. */
+  confirmationTiers?: RequiredConfirmationsOptions;
 }
 
 // ── F4: Failure-Closed Capacity Reservation (paper §5.4) ───────────────────
@@ -228,6 +316,18 @@ export class SettlementCapacityLimiter implements CapacityLimiter {
 export async function guardedSettle<TReq>(req: TReq, opts: GuardOptions<TReq>): Promise<GuardResult> {
   const { nonce, store, settler, binding, capacity } = opts;
 
+  // Attack I-A: resolve the required depth up front, before claiming the
+  // nonce, so a misconfigured gate fails loudly instead of locking funds.
+  const requiredDepth =
+    opts.minConfirmations === undefined && opts.amountAtomic === undefined
+      ? undefined
+      : Math.max(
+          opts.minConfirmations === undefined ? 0 : parseDepth(opts.minConfirmations, "minConfirmations"),
+          opts.amountAtomic === undefined
+            ? 0
+            : requiredConfirmations(opts.amountAtomic, opts.confirmationTiers)
+        );
+
   // F1: reject a payment presented for a different resource before doing work.
   if (binding) {
     const ok = verifyRequestBinding(binding.presented, binding.method, binding.uri, binding.body ?? "");
@@ -260,6 +360,29 @@ export async function guardedSettle<TReq>(req: TReq, opts: GuardOptions<TReq>): 
     }
 
     if (outcome.status === "confirmed") {
+      if (requiredDepth !== undefined) {
+        // Test the depth positively: `observed < required` is false for NaN,
+        // so a parse failure upstream would release. Only a finite observed
+        // depth at or above the requirement may succeed.
+        const observed = outcome.confirmations;
+        if (!(typeof observed === "number" && Number.isFinite(observed) && observed >= requiredDepth)) {
+          // Shallow or unreported depth is `unknown`, not success: keep the
+          // nonce locked (never released, never settled) for reconciliation.
+          return {
+            success: false,
+            reason: "insufficient_confirmations_locked",
+            confirmations: observed,
+            requiredConfirmations: requiredDepth,
+          };
+        }
+        await store.markSettled(nonce);
+        return {
+          success: true,
+          transaction: outcome.transaction,
+          confirmations: observed,
+          requiredConfirmations: requiredDepth,
+        };
+      }
       await store.markSettled(nonce);
       return { success: true, transaction: outcome.transaction };
     }

@@ -16,6 +16,7 @@ x402 decouples off-chain verification from on-chain settlement to get throughput
 | **F2** Duplicate-settlement race | I4 Authorization Uniqueness | Concurrent requests with one nonce all clear verification before any settles on-chain; each gets the full service, one pays. Rolling a timed-out nonce back to unused reopens it for replay. | `MemoryNonceStore` + `guardedSettle` — atomic Null→PENDING→SETTLED, never freed on an *unknown* outcome (paper §5.2, §5.4) |
 | **F3** Allowance overdraft (upto scheme) | I5 Balance Sufficiency | N concurrent requests against one signed allowance each read the full remaining balance before any deducts — total spend N × Vmax against a balance of Vmax. | `MemoryAllowanceStore` + `guardedCharge` — pessimistic reserve-commit: escrow Vmax atomically *before* execution, bill actual, refund the rest (paper §5.3) |
 | **F4** Denial of settlement | I2 Settlement Guarantee | An attacker floods the facilitator with slow settlements; the server has already delivered when honest settlements time out — service rendered, never paid. | `SettlementCapacityLimiter` in `guardedSettle` — reserve settlement capacity *before* serving; overflow gets 429, not free service (paper §5.4) |
+| **Attack I-A** Revert-grant (arXiv:2605.11781) | Settlement finality | A resource is released on a non-final settlement (mempool presence or shallow inclusion), then the tx is reorged away and the server is left unpaid. | `requiredConfirmations` + depth gating in `guardedSettle` — value-scaled depth (3 / 6 / 12, Corollary 10); below it the outcome is `unknown` and the nonce stays locked |
 | **F5** Hidden-compute pricing | G2 dynamic billing | Pay-per-token cost is unknowable at quote time; adversarial prompts maximize compute per fixed quote and free-ride the difference. | `AdaptivePricer` — EWMA-learned billing weight; quote `estimate × ratio × margin` as the Vmax you escrow, refund honest callers at commit (paper §5.5) |
 
 ## Install
@@ -62,6 +63,26 @@ A naïve facilitator deletes the nonce when settlement "fails" — but a facilit
 - `confirmed` → nonce is **SETTLED** (terminal, never replayable)
 - `failed_no_tx` → chain proved nothing landed → nonce **released** for an honest retry
 - `unknown` → nonce stays **PENDING** forever unless you reconcile it against the chain
+
+### Attack I-A: do not honor a shallow confirmation
+
+`confirmed` after a single-block inclusion is not finality. Pass `amountAtomic` (or an explicit `minConfirmations`) and `guardedSettle` only honors a `confirmed` outcome whose reported `confirmations` reach the required depth: 3 below $1, 6 up to $10, 12 above $10 (Corollary 10 of arXiv:2605.11781, USDC atomic units by default). Below that depth — or with no depth reported — the result is `insufficient_confirmations_locked`, the resource must not ship, and the nonce stays locked for reconciliation, exactly like an `unknown` outcome.
+
+A real settler MUST wait for the required depth before reporting `confirmed`, and report the depth it actually observed:
+
+```ts
+import { guardedSettle, requiredConfirmations } from "x402-guard";
+
+const result = await guardedSettle(req, {
+  nonce: auth.nonce,
+  store,
+  amountAtomic: auth.amount, // derives the depth; or minConfirmations: 12
+  settler: async (r) => {
+    const { tx, confirmations } = await settleAndWait(r, requiredConfirmations(auth.amount));
+    return { status: "confirmed", transaction: tx, confirmations };
+  },
+});
+```
 
 ### F3: charge an `upto` allowance without overdraft
 
@@ -239,6 +260,7 @@ Resource-leakage ratio, seed 42:
 | **F2** Duplicate-settlement race | I4 | **95.0%** — 20 served, chain consumed 1 | **0%** (19 refused) |
 | **F3** Allowance overdraft | I5 | **50.0%** value — drew 1000 on a 500 allowance (**2.00×**) | **0%** (**1.00×**) |
 | **F4** Denial of settlement | I2 | **75.0%** — 12 served, 3 settled | **0%** (9 refused) |
+| **Attack I-A** Revert-grant (arXiv:2605.11781) | Settlement finality | A resource is released on a non-final settlement (mempool presence or shallow inclusion), then the tx is reorged away and the server is left unpaid. | `requiredConfirmations` + depth gating in `guardedSettle` — value-scaled depth (3 / 6 / 12, Corollary 10); below it the outcome is `unknown` and the nonce stays locked |
 | **F5** Hidden-compute pricing | G2 | **68.8%** value — 8,609 of 12,507 units free-ridden | **33.9%** — 4,244 units |
 
 F1–F4 close completely. **F5 does not, and is reported as a mitigation rather than a fix** — the paper itself notes there is no static defense when the true cost is unknowable at quote time. `npm run sweep` maps the frontier:
