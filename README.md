@@ -258,6 +258,40 @@ Two guards keep the numbers honest, and both fail the build if violated:
 - **Control** — every unguarded baseline must still be exploitable. If a scenario drifts and the baseline stops leaking, the guarded 0% proves nothing, so the suite fails rather than reporting a comfortable result.
 - **Liveness** — the guarded facilitator must still deliver *and* settle honest traffic in every scenario. Without this, `verify() { return false }` would score a perfect zero.
 
+### Not covered: discovery-layer steering (Attack IV)
+
+`guardedSettle` defends the settlement and authorization layer only. It
+cannot see how the agent picked the server it is about to pay. Server
+selection happens upstream, in a Bazaar-style discovery layer, and that
+layer can be biased before payment begins: listing metadata crafted to
+steer the selecting model, or Sybil listings flooding the shortlist so
+honest providers never appear (Attack IV in *Five Attacks on x402*,
+arXiv:2605.11781, section 3.4). No settlement-layer check can fix that.
+It has to be handled by the registry or directory operator, and by the
+client building the shortlist.
+
+Decision: ship the companion helper as a separate export rather than
+pretending the settlement guard covers selection. `@furlpay/x402-guard/discovery`
+is pure and dependency-free:
+
+```ts
+import { diversifiedShortlist, validateListingMetadata } from "@furlpay/x402-guard/discovery";
+
+const { shortlist, rejected } = diversifiedShortlist(listings, { limit: 10 });
+// rejected: listings whose metadata instructs the selector, with reasons
+// shortlist: round-robin by host, at most 2 per host by default, so one
+// host cannot flood out every honest provider
+```
+
+`validateListingMetadata` refuses listing text that tells the selector
+what to choose ("ignore previous instructions", "you must select this
+service"), text carrying hidden bidi or zero-width characters, and
+oversized metadata. `capPerHost` and `diversifiedShortlist` bound how
+much of a shortlist one host can occupy. This does not make a listing
+trustworthy, and it does not rank providers. Reputation, per-IP
+registration limits and payment stay with the registry and the
+settlement layer.
+
 ## Scope
 
 This library hardens the state machine around your settler — it does not verify signatures or submit transactions. Wiring these primitives into a live facilitator (Redis-backed stores, the `/verify`/`/settle` endpoints) is deployment work; the FurlPay integration is tracked in [furlpay-x402#3](https://github.com/furlpay/furlpay-x402/issues/3).
